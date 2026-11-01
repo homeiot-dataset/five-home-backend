@@ -1,0 +1,133 @@
+"""자동 통합 시험. 서버를 켜둔 상태에서 `python tests/run_flow.py` 실행.
+정상 / 검증 실패 / 웹 실패 / 웹 없음 / 중복 요청 / 타임아웃 / 웹 끊김을 한 번에 확인한다."""
+import asyncio
+import json
+import uuid
+
+import websockets
+
+HOST = "ws://localhost:8765"
+sys_results = []
+
+
+def check(name, cond):
+    sys_results.append(cond)
+    print(("PASS " if cond else "FAIL ") + name)
+
+
+async def recv_until(ws, pred, timeout=8):
+    async def loop():
+        while True:
+            m = json.loads(await ws.recv())
+            if pred(m):
+                return m
+    return await asyncio.wait_for(loop(), timeout)
+
+
+def req(command, rid=None):
+    return {"type": "command_request", "schema_version": "1.0", "request_id": rid or str(uuid.uuid4()),
+            "recognized_text": "테스트", "command": command}
+
+
+AC23 = {"function": "control_special_feature", "arguments": {"object": 2, "type": 1, "value": 23}}
+
+
+async def web_responder(ws, mode="ok"):
+    ver = 0
+    async for raw in ws:
+        m = json.loads(raw)
+        if m.get("type") == "apply_command" and mode != "silent":
+            ver += 1
+            ok = mode == "ok"
+            await ws.send(json.dumps({"type": "apply_result", "schema_version": "1.0",
+                                      "request_id": m["request_id"], "success": ok, "state_version": ver,
+                                      "device_results": [{"object": 2, "success": ok, "state": {"temperature": 23} if ok else {}}]}))
+
+
+async def main():
+    # 1) 웹 없음
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
+        await recv_until(app, lambda m: m["type"] == "connection_update")
+        await board.send(json.dumps(req(AC23)))
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        check("웹 없으면 WEB_DISCONNECTED", m.get("error_code") == "WEB_DISCONNECTED")
+
+    # 2) 정상 흐름 + 검증 실패 + 중복 + 상태 저장
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board, \
+            websockets.connect(HOST + "/web") as web:
+        task = asyncio.create_task(web_responder(web, "ok"))
+        rid = str(uuid.uuid4())
+        await board.send(json.dumps(req(AC23, rid)))
+        m = await recv_until(app, lambda m: m.get("status") == "completed")
+        check("정상: 앱이 completed 수신", m["request_id"] == rid and "23도" in m["message"])
+        s = await recv_until(board, lambda m: m["type"] == "speak_result")
+        check("정상: 보드가 speak_result(success) 수신", s["success"] is True)
+
+        await board.send(json.dumps(req(AC23, rid)))
+        s = await recv_until(board, lambda m: m["type"] == "speak_result")
+        check("같은 request_id 재전송은 DUPLICATE_REQUEST", s.get("error_code") == "DUPLICATE_REQUEST")
+
+        bad = {"function": "control_special_feature", "arguments": {"object": 2, "type": 1, "value": 99}}
+        await board.send(json.dumps(req(bad)))
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        check("온도 99는 INVALID_ARGUMENT", m.get("error_code") == "INVALID_ARGUMENT")
+
+        evil = {"function": "os.system", "arguments": {"cmd": "ls"}}
+        await board.send(json.dumps(req(evil)))
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        check("허용 안 된 함수는 INVALID_COMMAND", m.get("error_code") == "INVALID_COMMAND")
+
+        dsl_req = {"type": "command_request", "schema_version": "1.0", "request_id": str(uuid.uuid4()),
+                   "recognized_text": "에어컨 23도로 해줘",
+                   "dsl": "<five_1>(object=2, type=1, value=23)<five_end>"}
+        await board.send(json.dumps(dsl_req))
+        m = await recv_until(app, lambda m: m.get("status") == "completed")
+        check("보드가 DSL 문자열만 보내도 처리", "23도" in m["message"])
+
+        dsl_bad = dict(dsl_req, request_id=str(uuid.uuid4()),
+                       dsl="네, 켤게요. <five_0>(object=1, type=1)<five_end>")
+        await board.send(json.dumps(dsl_bad))
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        check("DSL에 설명 문구가 붙으면 INVALID_COMMAND", m.get("error_code") == "INVALID_COMMAND")
+        task.cancel()
+
+    # 3) 웹이 실패 회신
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board, \
+            websockets.connect(HOST + "/web") as web:
+        task = asyncio.create_task(web_responder(web, "fail"))
+        await board.send(json.dumps(req(AC23)))
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        check("웹 실패 회신은 APPLY_FAILED", m.get("error_code") == "APPLY_FAILED")
+        task.cancel()
+
+    # 4) 웹이 답이 없음 -> 타임아웃
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board, \
+            websockets.connect(HOST + "/web") as web:
+        task = asyncio.create_task(web_responder(web, "silent"))
+        await board.send(json.dumps(req(AC23)))
+        m = await recv_until(app, lambda m: m.get("status") == "failed", timeout=10)
+        check("웹 무응답은 TIMEOUT", m.get("error_code") == "TIMEOUT")
+        task.cancel()
+
+    # 5) 요청 처리 중 웹 끊김
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
+        web = await websockets.connect(HOST + "/web")
+        task = asyncio.create_task(web_responder(web, "silent"))
+        await board.send(json.dumps(req(AC23)))
+        await recv_until(app, lambda m: m.get("status") == "applying")
+        task.cancel()
+        await web.close()
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        check("처리 중 웹 끊김은 WEB_DISCONNECTED", m.get("error_code") == "WEB_DISCONNECTED")
+
+    # 6) 기존 앱 데모(API01/02)
+    async with websockets.connect(HOST + "/") as app:
+        rid = str(uuid.uuid4())
+        await app.send(json.dumps({"type": "demo_start", "request_id": rid}))
+        m = await recv_until(app, lambda m: m.get("status") == "completed", timeout=10)
+        check("demo_start -> completed (기존 앱 호환)", m["request_id"] == rid)
+
+    print(f"\n{sum(sys_results)}/{len(sys_results)} 통과")
+
+
+asyncio.run(main())
