@@ -24,6 +24,9 @@ SCHEMA_VERSION = "1.0"
 APPLY_TIMEOUT_SEC = 5.0     # 웹이 이 시간 안에 결과를 안 주면 '적용 여부 미확인' 처리
 DEMO_STEP_DELAY_SEC = 1.5   # 기존 앱 테스트 서버의 단계 연출 간격
 
+CONFIRM_FUNCTION = "request_confirmation"
+CONFIRM_MESSAGE = "잘 못 알아들었어요. 다시 말씀해 주세요."   # 팀 합의 전 임시 문구
+
 KNOWN_WEB_ERRORS = {"INVALID_COMMAND", "INVALID_ARGUMENT", "APPLY_FAILED", "PARTIAL_APPLY"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -157,6 +160,16 @@ class Hub:
             if command is None:
                 await self.fail(request_id, "INVALID_COMMAND", "모델 출력 형식이 올바르지 않아요.", text)
                 return
+        if isinstance(command, dict) and command.get("function") == CONFIRM_FUNCTION:
+            # 모델이 모호한 요청이라고 판단한 경우: 기기는 건드리지 않고 다시 말해 달라고만 안내
+            args = command.get("arguments")
+            confirm = args.get("confirm") if isinstance(args, dict) else None
+            if set(command) == {"function", "arguments"} and set(args) == {"confirm"} \
+                    and isinstance(confirm, int) and not isinstance(confirm, bool) and confirm == 1:
+                await self.fail(request_id, "NEED_CONFIRMATION", CONFIRM_MESSAGE, text)
+            else:
+                await self.fail(request_id, "INVALID_ARGUMENT", "확인 요청 형식이 올바르지 않아요.", text)
+            return
         error = validate_command(command)
         if error:
             await self.fail(request_id, error[0], error[1], text)

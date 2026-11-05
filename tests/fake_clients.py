@@ -9,6 +9,8 @@
   python tests/fake_clients.py board light on
   python tests/fake_clients.py board scene 3            # 영화 모드
   python tests/fake_clients.py board bad                # 일부러 범위 밖 값(검증 시험)
+  python tests/fake_clients.py board dsl "<five_1>(object=2, type=1, value=23)<five_end>"   # DSL 원문 그대로 전송
+  python tests/fake_clients.py board dsl "<five_3>(confirm=1)<five_end>"                     # 확인 요청 출력 시험
 """
 import argparse
 import asyncio
@@ -38,16 +40,16 @@ def make_device_results(command):
     f, a = command["function"], command["arguments"]
     if f == "run_scene":
         table = {
-            1: [(1, {"power": False}), (2, {"power": False}), (4, {"power": False}), (3, {"openness": 0})],
-            2: [(1, {"power": False}), (4, {"power": False}), (3, {"openness": 0}), (2, {"power": True})],
-            3: [(4, {"power": True}), (3, {"openness": 0}), (1, {"power": False})],
+            1: [(1, {"power": False}), (2, {"power": False}), (4, {"power": False}), (3, {"position": 0})],
+            2: [(1, {"power": False}), (4, {"power": False}), (3, {"position": 0}), (2, {"power": True})],
+            3: [(4, {"power": True}), (3, {"position": 0}), (1, {"power": False})],
         }
         return [{"object": o, "success": True, "state": s} for o, s in table[a["scene"]]]
     if f == "control_device":
-        key = "openness" if a["object"] == 3 else "power"
+        key = "position" if a["object"] == 3 else "power"
         val = (0 if a["type"] == 2 else 100) if a["object"] == 3 else a["type"] == 1
         return [{"object": a["object"], "success": True, "state": {key: val}}]
-    names = {(2, 1): "temperature", (2, 2): "fan", (2, 3): "mode", (3, 1): "openness", (4, 1): "volume", (4, 2): "channel"}
+    names = {(2, 1): "temperature", (2, 2): "fan", (2, 3): "mode", (3, 1): "position", (4, 1): "volume", (4, 2): "channel"}
     return [{"object": a["object"], "success": True, "state": {names[(a["object"], a["type"])]: a["value"]}}]
 
 
@@ -81,10 +83,13 @@ async def run_web():
 
 
 async def run_board():
-    command = build_command(args.kind, args.value)
     async with websockets.connect(HOST + "/board") as ws:
         request = {"type": "command_request", "schema_version": "1.0", "request_id": str(uuid.uuid4()),
-                   "recognized_text": args.text, "command": command}
+                   "recognized_text": args.text}
+        if args.kind == "dsl":
+            request["dsl"] = args.value
+        else:
+            request["command"] = build_command(args.kind, args.value)
         await ws.send(json.dumps(request))
         print("[보드 송신]", json.dumps(request, ensure_ascii=False))
         try:

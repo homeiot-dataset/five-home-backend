@@ -89,6 +89,18 @@ async def main():
         await board.send(json.dumps(dsl_bad))
         m = await recv_until(app, lambda m: m.get("status") == "failed")
         check("DSL에 설명 문구가 붙으면 INVALID_COMMAND", m.get("error_code") == "INVALID_COMMAND")
+
+        confirm_req = dict(dsl_req, request_id=str(uuid.uuid4()), dsl="<five_3>(confirm=1)<five_end>")
+        await board.send(json.dumps(confirm_req))
+        m = await recv_until(app, lambda m: m.get("status") == "failed")
+        s = await recv_until(board, lambda m: m["type"] == "speak_result" and m["request_id"] == confirm_req["request_id"])
+        check("확인 요청(five_3)은 NEED_CONFIRMATION + 안내 문구", m.get("error_code") == "NEED_CONFIRMATION"
+              and "다시 말씀" in s["message"])
+
+        tv_req = req({"function": "control_device", "arguments": {"object": 4, "type": 1}}, None)
+        await board.send(json.dumps(tv_req))
+        m = await recv_until(app, lambda m: m.get("status") == "completed" and m["request_id"] == tv_req["request_id"])
+        check("TV 켜기 안내 문구는 'TV를'", m["message"] == "TV를 켰어요.")
         task.cancel()
 
     # 3) 웹이 실패 회신
