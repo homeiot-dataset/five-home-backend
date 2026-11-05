@@ -20,7 +20,7 @@ SPECIAL_RANGES = {
     (4, 2): (1, 999),   # TV 채널 (상한 999는 팀 확정 필요)
 }
 
-SCENES = {1, 2, 3}  # 외출 / 수면 / 영화
+SCENES = {1, 2, 3, 4, 5}  # 외출 / 수면 / 영화 / 귀가 / 기상 (11-05 회의에서 4, 5 추가 결정)
 
 _EXPECTED_KEYS = {
     "control_device": {"object", "type"},

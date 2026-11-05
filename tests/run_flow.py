@@ -44,6 +44,82 @@ async def web_responder(ws, mode="ok"):
                                       "device_results": [{"object": 2, "success": ok, "state": {"temperature": 23} if ok else {}}]}))
 
 
+def health():
+    import urllib.request
+    with urllib.request.urlopen("http://localhost:8765/health", timeout=5) as r:
+        return json.loads(r.read().decode())
+
+
+def device_result(obj, state, ok=True):
+    return {"object": obj, "success": ok, "state": state if ok else {}}
+
+
+async def web_script(ws, replies):
+    """apply_command가 올 때마다 replies에서 하나씩 꺼내 회신. 각 항목은 (device_results 리스트)."""
+    ver = 0
+    async for raw in ws:
+        m = json.loads(raw)
+        if m.get("type") == "apply_command" and replies:
+            ver += 1
+            await ws.send(json.dumps({"type": "apply_result", "schema_version": "1.0",
+                                      "request_id": m["request_id"], "success": True,
+                                      "state_version": ver, "device_results": replies.pop(0)}))
+
+
+async def state_tests():
+    # 귀가(4)/기상(5) 장면이 웹까지 전달되고 완료되는지
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board, \
+            websockets.connect(HOST + "/web") as web:
+        await recv_until(web, lambda m: m["type"] == "state_sync")
+        seen = []
+
+        async def collect():
+            async for raw in web:
+                m = json.loads(raw)
+                if m.get("type") == "apply_command":
+                    seen.append(m)
+                    await web.send(json.dumps({"type": "apply_result", "schema_version": "1.0",
+                                               "request_id": m["request_id"], "success": True, "state_version": 1,
+                                               "device_results": [device_result(1, {"power": True})]}))
+        task = asyncio.create_task(collect())
+        for scene, name in ((4, "귀가"), (5, "기상")):
+            await board.send(json.dumps(req({"function": "run_scene", "arguments": {"scene": scene}}, "")))
+            m = await recv_until(app, lambda m: m.get("status") == "completed")
+            check(f"{name} 모드(scene={scene}) 완료", name in m["message"] and seen[-1]["command"]["arguments"]["scene"] == scene)
+        task.cancel()
+
+    # TV를 끈 상태에서 볼륨을 바꾸면 전원도 켜지고, 안내 문구에 알려주는지
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board, \
+            websockets.connect(HOST + "/web") as web:
+        await recv_until(web, lambda m: m["type"] == "state_sync")
+        replies = [[device_result(4, {"power": False})],                          # TV 끄기 결과
+                   [device_result(4, {"volume": 30})]]                            # 볼륨 30 (웹이 power를 안 보내도)
+        task = asyncio.create_task(web_script(web, replies))
+        await board.send(json.dumps(req({"function": "control_device", "arguments": {"object": 4, "type": 2}}, "")))
+        await recv_until(app, lambda m: m.get("status") == "completed")
+        await board.send(json.dumps(req({"function": "control_special_feature",
+                                         "arguments": {"object": 4, "type": 1, "value": 30}}, "")))
+        m = await recv_until(app, lambda m: m.get("status") == "completed")
+        check("꺼진 TV의 볼륨을 바꾸면 'TV도 같이 켰어요' 안내", m["message"] == "TV 볼륨을 30으로 맞췄어요. TV도 같이 켰어요.")
+        st = health()["devices"].get("4", {})
+        check("서버가 TV를 전원 켜짐, 볼륨 30으로 기록", st.get("power") is True and st.get("volume") == 30)
+
+        # 켜져 있는 TV는 추가 안내 없음
+        replies.append([device_result(4, {"volume": 40})])
+        await board.send(json.dumps(req({"function": "control_special_feature",
+                                         "arguments": {"object": 4, "type": 1, "value": 40}}, "")))
+        m = await recv_until(app, lambda m: m.get("status") == "completed" and "40" in m["message"])
+        check("이미 켜진 TV는 추가 안내 없음", "같이 켰어요" not in m["message"])
+        task.cancel()
+
+    # 웹이 새로고침(재연결)되면 서버가 최신 상태를 내려주는지 (웹 쪽 state_version이 0부터 다시 시작해도 무관)
+    async with websockets.connect(HOST + "/web") as web:
+        sync = await recv_until(web, lambda m: m["type"] == "state_sync")
+        tv = sync["devices"].get("4", {})
+        check("웹 재연결 시 state_sync로 최신 상태 전달", tv.get("power") is True and tv.get("volume") == 40
+              and sync["state_version"] >= 1)
+
+
 async def main():
     # 1) 웹 없음
     async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
@@ -138,6 +214,8 @@ async def main():
         await app.send(json.dumps({"type": "demo_start", "request_id": rid}))
         m = await recv_until(app, lambda m: m.get("status") == "completed", timeout=10)
         check("demo_start -> completed (기존 앱 호환)", m["request_id"] == rid)
+
+    await state_tests()
 
     print(f"\n{sum(sys_results)}/{len(sys_results)} 통과")
 

@@ -8,14 +8,16 @@
 import asyncio
 import json
 import logging
+import os
 from collections import OrderedDict
 from datetime import datetime, timezone
 from http import HTTPStatus
+from pathlib import Path
 
 from websockets.asyncio.server import serve
 
 from .dsl import parse_dsl
-from .messages import success_message
+from .messages import DEVICE_NAMES, success_message
 from .validation import validate_command
 
 HOST = "0.0.0.0"
@@ -26,6 +28,11 @@ DEMO_STEP_DELAY_SEC = 1.5   # 기존 앱 테스트 서버의 단계 연출 간�
 
 CONFIRM_FUNCTION = "request_confirmation"
 CONFIRM_MESSAGE = "잘 못 알아들었어요. 다시 말씀해 주세요."   # 팀 합의 전 임시 문구
+
+# 결정 2: 기기 상태 파일. 서버를 껐다 켜도 마지막 상태를 이어받는다. ""(빈 문자열)로 두면 저장하지 않는다.
+STATE_FILE = os.environ.get("FIVE_HOME_STATE_FILE", str(Path(__file__).resolve().parent.parent / "state.json"))
+# 결정 4: 이 기능들은 값을 바꾸면 꺼져 있던 기기의 전원도 켠다 (에어컨 온도·풍량·모드, TV 볼륨·채널)
+POWER_ON_FEATURES = {(2, 1), (2, 2), (2, 3), (4, 1), (4, 2)}
 
 KNOWN_WEB_ERRORS = {"INVALID_COMMAND", "INVALID_ARGUMENT", "APPLY_FAILED", "PARTIAL_APPLY"}
 
@@ -67,6 +74,66 @@ class Hub:
         self.finished = OrderedDict()     # request_id -> 최종 상태 (중복 요청 방지용)
         self.device_state = {}            # object -> 최신 상태
         self.state_version = 0
+
+    # ---------- 기기 상태 저장 (결정 2, 4) ----------
+    def load_state(self):
+        if not STATE_FILE:
+            return
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            self.state_version = int(data.get("state_version", 0))
+            self.device_state = {int(k): v for k, v in data.get("devices", {}).items() if isinstance(v, dict)}
+            log.info("저장된 기기 상태를 불러왔어요 (state_version=%d)", self.state_version)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("상태 파일을 읽지 못해 빈 상태로 시작해요: %r", e)
+
+    def save_state(self):
+        if not STATE_FILE:
+            return
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"state_version": self.state_version,
+                           "devices": {str(k): v for k, v in self.device_state.items()}},
+                          f, ensure_ascii=False, indent=2)
+            os.replace(tmp, STATE_FILE)
+        except OSError as e:
+            log.warning("상태 파일을 저장하지 못했어요: %r", e)
+
+    def state_payload(self):
+        """웹이 (재)연결될 때 내려주는 최신 상태. devices가 비어 있으면 아직 기록된 상태가 없다는 뜻."""
+        return {
+            "type": "state_sync",
+            "schema_version": SCHEMA_VERSION,
+            "state_version": self.state_version,
+            "devices": {str(k): v for k, v in sorted(self.device_state.items())},
+        }
+
+    def record_state(self, command, results, success):
+        """웹이 알려준 적용 결과를 기준 상태에 기록한다.
+        값을 바꾸는 명령이면 전원도 켜진 것으로 기록하고, 직전에 꺼져 있던 기기 이름을 돌려준다."""
+        obj, prev_power = None, None
+        if success and command["function"] == "control_special_feature":
+            a = command["arguments"]
+            if (a["object"], a["type"]) in POWER_ON_FEATURES:
+                obj = a["object"]
+                prev_power = self.device_state.get(obj, {}).get("power")
+        changed = False
+        for r in results:
+            if r["success"] and isinstance(r.get("state"), dict) and r["state"]:
+                self.device_state.setdefault(r["object"], {}).update(r["state"])
+                changed = True
+        if obj is not None:
+            if self.device_state.setdefault(obj, {}).get("power") is not True:
+                changed = True
+            self.device_state[obj]["power"] = True
+        if changed:
+            self.state_version += 1
+            self.save_state()
+        return DEVICE_NAMES[obj] if prev_power is False else None
 
     # ---------- 앱으로 보내는 메시지 ----------
     def connection_payload(self):
@@ -212,15 +279,14 @@ class Hub:
             await self.fail(request_id, "INVALID_RESULT", "웹의 적용 결과 형식이 올바르지 않아요.")
             return
 
-        # 성공한 기기의 최신 상태 저장 (순서가 뒤집힌 오래된 결과는 상태에 반영하지 않음)
-        if version >= self.state_version:
-            self.state_version = version
-            for r in results:
-                if r["success"] and isinstance(r.get("state"), dict):
-                    self.device_state.setdefault(r["object"], {}).update(r["state"])
+        # 백엔드가 기기 상태의 기준 저장소. (웹의 state_version은 새로고침하면 0부터 다시 시작하므로
+        # 순서 판단에 쓰지 않고, 백엔드가 받은 순서대로 자기 버전을 올린다.)
+        turned_on = self.record_state(p.command, results, msg["success"])
 
         if msg["success"]:
             message = success_message(p.command)
+            if turned_on:
+                message += f" {turned_on}도 같이 켰어요."
             self._drop_pending(request_id)
             self._remember(request_id, "completed")
             log.info("완료 %s", request_id)
@@ -299,6 +365,7 @@ async def handle_web(ws):
     await _replace(old)
     log.info("웹 연결")
     await hub.broadcast_connection()
+    await safe_send(ws, hub.state_payload())   # 결정 2: 연결되면 최신 기기 상태를 내려준다
     try:
         async for raw in ws:
             msg = parse_json(raw)
@@ -359,6 +426,7 @@ def process_request(connection, request):
 
 
 async def main():
+    hub.load_state()
     async with serve(handler, HOST, PORT, process_request=process_request):
         log.info("FIVE HOME 백엔드 실행 중 / 포트 %d  (종료: Ctrl+C)", PORT)
         await asyncio.Future()

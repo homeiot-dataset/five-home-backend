@@ -43,6 +43,9 @@ def make_device_results(command):
             1: [(1, {"power": False}), (2, {"power": False}), (4, {"power": False}), (3, {"position": 0})],
             2: [(1, {"power": False}), (4, {"power": False}), (3, {"position": 0}), (2, {"power": True})],
             3: [(4, {"power": True}), (3, {"position": 0}), (1, {"power": False})],
+            # 귀가: 조명·에어컨 켜기, 블라인드 닫기, TV 그대로 / 기상: 조명 켜기, 블라인드 열기, TV 켜기, 에어컨 그대로
+            4: [(1, {"power": True}), (2, {"power": True}), (3, {"position": 0})],
+            5: [(1, {"power": True}), (3, {"position": 100}), (4, {"power": True})],
         }
         return [{"object": o, "success": True, "state": s} for o, s in table[a["scene"]]]
     if f == "control_device":
@@ -50,7 +53,10 @@ def make_device_results(command):
         val = (0 if a["type"] == 2 else 100) if a["object"] == 3 else a["type"] == 1
         return [{"object": a["object"], "success": True, "state": {key: val}}]
     names = {(2, 1): "temperature", (2, 2): "fan", (2, 3): "mode", (3, 1): "position", (4, 1): "volume", (4, 2): "channel"}
-    return [{"object": a["object"], "success": True, "state": {names[(a["object"], a["type"])]: a["value"]}}]
+    state = {names[(a["object"], a["type"])]: a["value"]}
+    if (a["object"], a["type"]) in {(2, 1), (2, 2), (2, 3), (4, 1), (4, 2)}:
+        state["power"] = True          # 웹 SPECIAL_TURNS_ON: 값을 바꾸면 전원도 켬
+    return [{"object": a["object"], "success": True, "state": state}]
 
 
 async def run_app():
@@ -69,6 +75,9 @@ async def run_web():
         async for raw in ws:
             msg = json.loads(raw)
             print("[웹 수신]", raw)
+            if msg.get("type") == "state_sync":
+                print("[웹] 서버가 알려준 최신 기기 상태:", json.dumps(msg["devices"], ensure_ascii=False))
+                continue
             if msg.get("type") != "apply_command" or args.mode == "silent":
                 continue
             version += 1

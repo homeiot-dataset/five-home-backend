@@ -36,6 +36,13 @@ check("볼륨 30 -> 30으로", success_message(special(4, 1, 30)) == "TV 볼륨�
 check("볼륨 35 -> 35로 / 36 -> 36으로", ro(35) == "로" and ro(36) == "으로")
 check("볼륨 0, 100 -> 으로", ro(0) == "으로" and ro(100) == "으로")
 
+# 장면 4, 5 (11-05 회의 결정)
+check("귀가 모드 문구", success_message({"function": "run_scene", "arguments": {"scene": 4}}) == "귀가 모드를 실행했어요.")
+check("기상 모드 문구", success_message({"function": "run_scene", "arguments": {"scene": 5}}) == "기상 모드를 실행했어요.")
+check("장면 4, 5는 검증 통과", all(validate_command({"function": "run_scene", "arguments": {"scene": n}}) is None for n in (1, 2, 3, 4, 5)))
+check("장면 0, 6은 거부", all(validate_command({"function": "run_scene", "arguments": {"scene": n}})[0] == "INVALID_ARGUMENT" for n in (0, 6)))
+check("DSL 귀가", parse_dsl("<five_2>(scene=4)<five_end>")["arguments"] == {"scene": 4})
+
 # DSL
 check("DSL five_0", parse_dsl("<five_0>(object=1, type=1)<five_end>") == dev(1, 1))
 check("DSL five_1", parse_dsl("<five_1>(object=2, type=1, value=23)<five_end>") == special(2, 1, 23))
