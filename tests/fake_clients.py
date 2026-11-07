@@ -11,6 +11,7 @@
   python tests/fake_clients.py board bad                # 일부러 범위 밖 값(검증 시험)
   python tests/fake_clients.py board dsl "<five_1>(object=2, type=1, value=23)<five_end>"   # DSL 원문 그대로 전송
   python tests/fake_clients.py board dsl "<five_3>(confirm=1)<five_end>"                     # 확인 요청 출력 시험
+  python tests/fake_clients.py board stt "에어컨 이십삼도로 해줘"                              # 음성 인식 결과(stt_result)만 전송
 """
 import argparse
 import asyncio
@@ -92,6 +93,14 @@ async def run_web():
 
 
 async def run_board():
+    if args.kind == "stt":
+        async with websockets.connect(HOST + "/board") as ws:
+            stt = {"type": "stt_result", "schema_version": "1.0", "request_id": str(uuid.uuid4()),
+                   "recognized_text": args.value}
+            await ws.send(json.dumps(stt, ensure_ascii=False))
+            print("[보드 송신]", json.dumps(stt, ensure_ascii=False))
+            await asyncio.sleep(0.5)
+        return
     async with websockets.connect(HOST + "/board") as ws:
         request = {"type": "command_request", "schema_version": "1.0", "request_id": str(uuid.uuid4()),
                    "recognized_text": args.text}

@@ -120,6 +120,31 @@ async def state_tests():
               and sync["state_version"] >= 1)
 
 
+async def stt_tests():
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
+        stt = {"type": "stt_result", "schema_version": "1.0", "request_id": str(uuid.uuid4()),
+               "recognized_text": "에어컨 이십삼도로 해줘", "extra_field": {"confidence": 0.93}}
+        await board.send(json.dumps(stt, ensure_ascii=False))
+        m = await recv_until(app, lambda m: m.get("type") == "stt_result")
+        check("보드의 stt_result를 앱에 그대로 전달 (추가 필드도 보존)", m == stt)
+
+        # recognized_text가 없는 잘못된 메시지는 전달하지 않고, 뒤이은 정상 메시지는 정상 전달
+        await board.send(json.dumps({"type": "stt_result", "request_id": "bad"}))
+        good = {"type": "stt_result", "request_id": "ok-1", "recognized_text": ""}
+        await board.send(json.dumps(good))
+        m = await recv_until(app, lambda m: m.get("type") == "stt_result")
+        check("recognized_text 없는 stt_result는 전달하지 않음 (빈 문자열은 전달)", m == good)
+
+    # 앱이 여러 대여도 모두 받는지
+    async with websockets.connect(HOST + "/") as app1, websockets.connect(HOST + "/") as app2, \
+            websockets.connect(HOST + "/board") as board:
+        stt = {"type": "stt_result", "request_id": "multi", "recognized_text": "불 켜"}
+        await board.send(json.dumps(stt, ensure_ascii=False))
+        m1 = await recv_until(app1, lambda m: m.get("type") == "stt_result")
+        m2 = await recv_until(app2, lambda m: m.get("type") == "stt_result")
+        check("앱 2대 모두 stt_result 수신", m1 == stt and m2 == stt)
+
+
 async def main():
     # 1) 웹 없음
     async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
@@ -216,6 +241,7 @@ async def main():
         check("demo_start -> completed (기존 앱 호환)", m["request_id"] == rid)
 
     await state_tests()
+    await stt_tests()
 
     print(f"\n{sum(sys_results)}/{len(sys_results)} 통과")
 

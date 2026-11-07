@@ -17,8 +17,8 @@ python -m app.main
 
 | 누가 | 주소 | 보내는 것 | 받는 것 |
 |---|---|---|---|
-| 모바일 앱 | `ws://PC주소:8765/` | `demo_start` | `command_update`, `connection_update` |
-| 보드 | `ws://PC주소:8765/board` | `command_request` | `speak_result` |
+| 모바일 앱 | `ws://PC주소:8765/` | `demo_start` | `command_update`, `connection_update`, `stt_result` |
+| 보드 | `ws://PC주소:8765/board` | `command_request`, `stt_result` | `speak_result` |
 | 웹(Three.js) | `ws://PC주소:8765/web` | `apply_result` | `apply_command`, `state_sync` |
 
 앱은 기존 테스트 서버와 같은 주소(포트 8765, 경로 없음)라서 설정을 바꿀 필요가 없어요.
@@ -70,6 +70,19 @@ python tests/fake_clients.py board ac 23    # 가짜 보드: 에어컨 23도
 모델이 모호한 요청에 내는 확인 요청 `<five_3>(confirm=1)<five_end>`는 웹에 보내지 않고, 보드와 앱에 `NEED_CONFIRMATION` +
 "잘 못 알아들었어요. 다시 말씀해 주세요."를 바로 돌려줘요. (임시 처리. 문구와 앱 표시 방식은 팀 합의 필요) 결과는 같은 연결로 `speak_result`(message, success)가 오고, TTS는 이 message를 읽으면 돼요.
 서버는 값이 허용 범위인지만 확인할 수 있고, 모델이 문장을 잘못 이해한 경우(예: 조명을 블라인드로 착각)는 걸러내지 못해요.
+
+## 음성 인식 결과(stt_result) 전달
+
+보드가 STT를 마치면 바로 `stt_result`를 보내고, 서버는 **내용을 바꾸지 않고 연결된 모든 앱에 그대로** 넘겨요.
+앱 화면에 "들은 말"을 명령 처리보다 먼저 보여주려는 용도예요.
+```json
+{"type":"stt_result","schema_version":"1.0","request_id":"<UUID>","recognized_text":"에어컨 이십삼도로 해줘"}
+```
+- 필수는 `type`이 `stt_result`인 것과 문자열 `recognized_text`뿐이에요. 없으면 앱에 전달하지 않고 서버 로그에만 남겨요(빈 문자열은 전달).
+- 그 밖의 필드(`request_id`, `schema_version`, 추가 필드)는 서버가 검사하거나 바꾸지 않고 그대로 가요.
+  그래서 **보드가 보내는 필드 이름과 앱이 읽는 필드 이름이 서로 같아야 해요.**
+- 같은 `request_id`로 이어서 오는 `command_request`와 `command_update`는 기존대로 동작해요.
+- 가짜 보드로 시험: `python tests/fake_clients.py board stt "에어컨 이십삼도로 해줘"`
 
 ## 11-05 회의 결정 반영 현황
 

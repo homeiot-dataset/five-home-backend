@@ -196,6 +196,18 @@ class Hub:
         if request_id in self.pending:
             await self.fail(request_id, "TIMEOUT", "적용 여부를 확인하지 못했어요.")
 
+    # ---------- 보드: stt_result (음성 인식 결과를 앱에 그대로 전달) ----------
+    async def handle_stt_result(self, msg):
+        """보드가 STT 결과를 보내면, 내용을 바꾸지 않고 연결된 모든 앱에 그대로 전달한다.
+        (보드와 앱이 정한 필드가 무엇이든 서버가 가공하지 않는다. 필수는 type과 문자열 recognized_text뿐)"""
+        if not isinstance(msg.get("recognized_text"), str):
+            log.warning("recognized_text가 문자열이 아닌 stt_result 무시")
+            return
+        if not isinstance(msg.get("request_id"), str):
+            log.warning("request_id 없는 stt_result (그대로 전달은 해요)")
+        log.info("STT 결과 전달: %s", msg["recognized_text"])
+        await self.broadcast_apps(msg)
+
     # ---------- 보드: command_request (API03) ----------
     async def handle_command_request(self, msg):
         request_id = msg.get("request_id")
@@ -349,8 +361,12 @@ async def handle_board(ws):
     try:
         async for raw in ws:
             msg = parse_json(raw)
-            if msg and msg.get("type") == "command_request":
+            if not msg:
+                continue
+            if msg.get("type") == "command_request":
                 await hub.handle_command_request(msg)
+            elif msg.get("type") == "stt_result":
+                await hub.handle_stt_result(msg)
     except Exception as e:  # 연결 끊김 포함
         log.debug("보드 연결 종료: %r", e)
     finally:
