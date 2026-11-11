@@ -6,6 +6,7 @@
 실행:  python -m app.main
 """
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -31,6 +32,14 @@ CONFIRM_MESSAGE = "잘 못 알아들었어요. 다시 말씀해 주세요."   # 
 
 # 결정 2: 기기 상태 파일. 서버를 껐다 켜도 마지막 상태를 이어받는다. ""(빈 문자열)로 두면 저장하지 않는다.
 STATE_FILE = os.environ.get("FIVE_HOME_STATE_FILE", str(Path(__file__).resolve().parent.parent / "state.json"))
+# 서버를 처음 켰을 때(저장된 상태가 없을 때) 쓰는 기본 상태. 웹 시뮬레이터가 처음 시작할 때의 상태와 같다.
+# (웹 index.html의 state 초기값: 조명 꺼짐 / 에어컨 꺼짐 24도 풍량2 모드1 / 블라인드 100% / TV 꺼짐 볼륨20 채널1)
+DEFAULT_DEVICE_STATE = {
+    1: {"power": False},
+    2: {"power": False, "temperature": 24, "fan": 2, "mode": 1},
+    3: {"position": 100},
+    4: {"power": False, "volume": 20, "channel": 1},
+}
 # 결정 4: 이 기능들은 값을 바꾸면 꺼져 있던 기기의 전원도 켠다 (에어컨 온도·풍량·모드, TV 볼륨·채널)
 POWER_ON_FEATURES = {(2, 1), (2, 2), (2, 3), (4, 1), (4, 2)}
 
@@ -72,7 +81,7 @@ class Hub:
         self.apps = set()
         self.pending = {}                 # request_id -> Pending
         self.finished = OrderedDict()     # request_id -> 최종 상태 (중복 요청 방지용)
-        self.device_state = {}            # object -> 최신 상태
+        self.device_state = copy.deepcopy(DEFAULT_DEVICE_STATE)   # object -> 최신 상태 (처음엔 기본값)
         self.state_version = 0
 
     # ---------- 기기 상태 저장 (결정 2, 4) ----------
@@ -83,7 +92,10 @@ class Hub:
             with open(STATE_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             self.state_version = int(data.get("state_version", 0))
-            self.device_state = {int(k): v for k, v in data.get("devices", {}).items() if isinstance(v, dict)}
+            # 기본값 위에 저장된 값을 덮어쓴다 (파일에 없는 기기·항목은 기본값 유지)
+            for k, v in data.get("devices", {}).items():
+                if isinstance(v, dict):
+                    self.device_state.setdefault(int(k), {}).update(v)
             log.info("저장된 기기 상태를 불러왔어요 (state_version=%d)", self.state_version)
         except FileNotFoundError:
             pass
@@ -104,7 +116,7 @@ class Hub:
             log.warning("상태 파일을 저장하지 못했어요: %r", e)
 
     def state_payload(self):
-        """웹이 (재)연결될 때 내려주는 최신 상태. devices가 비어 있으면 아직 기록된 상태가 없다는 뜻."""
+        """웹이 (재)연결될 때 내려주는 최신 상태. 기록이 없는 기기는 기본 상태로 채워서 항상 4대 전부 보낸다."""
         return {
             "type": "state_sync",
             "schema_version": SCHEMA_VERSION,

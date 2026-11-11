@@ -118,6 +118,7 @@ async def state_tests():
         tv = sync["devices"].get("4", {})
         check("웹 재연결 시 state_sync로 최신 상태 전달", tv.get("power") is True and tv.get("volume") == 40
               and sync["state_version"] >= 1)
+        check("state_sync에 기기 4대가 항상 들어 있음 (기본 상태 포함)", set(sync["devices"]) == {"1", "2", "3", "4"})
 
 
 async def stt_tests():

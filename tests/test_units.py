@@ -43,6 +43,23 @@ check("장면 4, 5는 검증 통과", all(validate_command({"function": "run_sce
 check("장면 0, 6은 거부", all(validate_command({"function": "run_scene", "arguments": {"scene": n}})[0] == "INVALID_ARGUMENT" for n in (0, 6)))
 check("DSL 귀가", parse_dsl("<five_2>(scene=4)<five_end>")["arguments"] == {"scene": 4})
 
+# 처음 켰을 때(기록 없음) 기본 상태: 꺼져 있던 기기를 켜면 안내가 붙어야 함
+from app.main import Hub  # noqa: E402
+
+h = Hub()
+check("기본 상태: 4대 모두 있음", set(h.device_state) == {1, 2, 3, 4})
+check("기본 상태: 에어컨 꺼짐 24도", h.device_state[2] == {"power": False, "temperature": 24, "fan": 2, "mode": 1})
+check("기본 상태: TV 꺼짐 볼륨20 채널1", h.device_state[4] == {"power": False, "volume": 20, "channel": 1})
+check("처음 에어컨 23도 -> 에어컨도 같이 켠 것으로 처리",
+      h.record_state(special(2, 1, 23), [{"object": 2, "success": True, "state": {"temperature": 23}}], True) == "에어컨")
+check("그 뒤에는 에어컨이 켜진 상태", h.device_state[2]["power"] is True and h.device_state[2]["temperature"] == 23)
+check("한 번 켜진 뒤 다시 바꾸면 안내 없음",
+      h.record_state(special(2, 1, 25), [{"object": 2, "success": True, "state": {"temperature": 25}}], True) is None)
+check("state_sync는 항상 4대 전부", set(Hub().state_payload()["devices"]) == {"1", "2", "3", "4"})
+h2 = Hub()
+check("전원 개념 없는 블라인드 값 변경은 켬 안내 없음",
+      h2.record_state(special(3, 1, 50), [{"object": 3, "success": True, "state": {"position": 50}}], True) is None)
+
 # DSL
 check("DSL five_0", parse_dsl("<five_0>(object=1, type=1)<five_end>") == dev(1, 1))
 check("DSL five_1", parse_dsl("<five_1>(object=2, type=1, value=23)<five_end>") == special(2, 1, 23))
