@@ -110,12 +110,15 @@ async def run_board():
             request["command"] = build_command(args.kind, args.value)
         await ws.send(json.dumps(request))
         print("[보드 송신]", json.dumps(request, ensure_ascii=False))
-        try:
+        async def wait_speak():
             async for raw in ws:
                 print("[보드 수신]", raw)
-                break
+                if json.loads(raw).get("type") == "speak_result":
+                    return
+        try:
+            await asyncio.wait_for(wait_speak(), 8)
         except asyncio.TimeoutError:
-            pass
+            print("[보드] speak_result를 받지 못했어요")
 
 
 if __name__ == "__main__":

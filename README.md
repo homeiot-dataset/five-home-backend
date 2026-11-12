@@ -17,8 +17,8 @@ python -m app.main
 
 | 누가 | 주소 | 보내는 것 | 받는 것 |
 |---|---|---|---|
-| 모바일 앱 | `ws://PC주소:8765/` | `demo_start` | `command_update`, `connection_update`, `stt_result` |
-| 보드 | `ws://PC주소:8765/board` | `command_request`, `stt_result` | `speak_result` |
+| 모바일 앱 | `ws://PC주소:8765/` | `demo_start`, `command_request`, `stt_result` | `command_update`, `connection_update`, `stt_result` |
+| 보드(앱 포함) | `ws://PC주소:8765/board` | `command_request`, `stt_result` | `speak_result`, `command_update`, `connection_update` |
 | 웹(Three.js) | `ws://PC주소:8765/web` | `apply_result`, `state_report` | `apply_command`, `state_sync` |
 
 앱은 기존 테스트 서버와 같은 주소(포트 8765, 경로 없음)라서 설정을 바꿀 필요가 없어요.
@@ -70,6 +70,20 @@ python tests/fake_clients.py board ac 23    # 가짜 보드: 에어컨 23도
 모델이 모호한 요청에 내는 확인 요청 `<five_3>(confirm=1)<five_end>`는 웹에 보내지 않고, 보드와 앱에 `NEED_CONFIRMATION` +
 "잘 못 알아들었어요. 다시 말씀해 주세요."를 바로 돌려줘요. (임시 처리. 문구와 앱 표시 방식은 팀 합의 필요) 결과는 같은 연결로 `speak_result`(message, success)가 오고, TTS는 이 message를 읽으면 돼요.
 서버는 값이 허용 범위인지만 확인할 수 있고, 모델이 문장을 잘못 이해한 경우(예: 조명을 블라인드로 착각)는 걸러내지 못해요.
+
+## 앱이 요청을 보내는 두 가지 방법
+
+STT를 탑재한 앱이 서버에 명령을 보내는 길은 둘 다 열려 있어요. 앱이 접속한 경로에 맞춰 쓰면 돼요.
+
+| 앱이 접속한 경로 | 요청 | 앱이 받는 것 |
+|---|---|---|
+| `/board` (11-11 결정: 보드 앱 하나로 정리) | `command_request`, `stt_result` | `command_update`(분석 중, 적용 중, 완료/실패), `connection_update`, 그리고 `speak_result` |
+| `/` 또는 `/app` | `command_request`, `stt_result` | `command_update`, `connection_update` (`speak_result`는 오지 않아요) |
+
+- 요청 형식은 보드의 `command_request`와 같아요(`schema_version` `"1.0"`, `request_id`, `recognized_text`, `command` 또는 `dsl`).
+- `/board` 연결은 이제 `speak_result`뿐 아니라 `command_update`, `connection_update`도 받아요. **모르는 type의 메시지는 무시하도록** 보드 쪽 코드를 확인해주세요.
+- `/`로 보낸 앱 요청의 결과는 보드에 음성 안내(`speak_result`)로 가지 않아요. 보드가 보낸 요청만 보드가 읽어요.
+- `stt_result`는 보낸 연결에는 되돌려주지 않고 다른 앱에만 전달해요.
 
 ## 음성 인식 결과(stt_result) 전달
 

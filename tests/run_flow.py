@@ -184,6 +184,82 @@ async def report_tests():
         task.cancel()
 
 
+def req_text(command, text, rid):
+    m = req(command, rid)
+    m["recognized_text"] = text
+    return m
+
+
+async def drain(ws, seconds=0.6):
+    """잠시 동안 도착하는 메시지를 모두 모아서 돌려준다"""
+    out = []
+    try:
+        while True:
+            out.append(json.loads(await asyncio.wait_for(ws.recv(), seconds)))
+    except asyncio.TimeoutError:
+        pass
+    return out
+
+
+async def route_tests():
+    AC24 = {"function": "control_special_feature", "arguments": {"object": 2, "type": 1, "value": 24}}
+
+    # 1) 앱이 / 경로로 요청을 보내도 처리되고 앱에 완료 회신이 오는지 (STT 탑재 앱)
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/web") as web:
+        await recv_until(web, lambda m: m["type"] == "state_sync")
+        replies = [[device_result(2, {"temperature": 24})]]
+        task = asyncio.create_task(web_script(web, replies))
+        rid = str(uuid.uuid4())
+        await app.send(json.dumps(req_text(AC24, "에어컨 이십사도로 해줘", rid), ensure_ascii=False))
+        m = await recv_until(app, lambda m: m.get("request_id") == rid and m.get("status") == "completed")
+        check("앱(/)이 보낸 command_request가 웹에 적용되고 앱에 completed 회신", "24도" in m["message"]
+              and m["recognized_text"] == "에어컨 이십사도로 해줘")
+        task.cancel()
+
+    # 2) /board 연결(보드 앱)이 진행 상태와 연결 상태를 받는지
+    async with websockets.connect(HOST + "/board") as board, websockets.connect(HOST + "/web") as web:
+        first = await recv_until(board, lambda m: m["type"] == "connection_update")
+        check("보드가 접속하면 connection_update를 받음", first["web_connected"] in (True, False))
+        replies = [[device_result(2, {"temperature": 24})]]
+        task = asyncio.create_task(web_script(web, replies))
+        rid = str(uuid.uuid4())
+        await board.send(json.dumps(req_text(AC24, "에어컨 이십사도로 해줘", rid), ensure_ascii=False))
+        got = []
+        while True:
+            m = json.loads(await asyncio.wait_for(board.recv(), 6))
+            got.append(m)
+            if m["type"] == "speak_result" and m["request_id"] == rid:
+                break
+        statuses = [m["status"] for m in got if m["type"] == "command_update" and m["request_id"] == rid]
+        check("보드 연결도 command_update 진행 상태(analyzing, applying, completed)를 받음",
+              statuses == ["analyzing", "applying", "completed"])
+        check("보드는 기존처럼 speak_result도 받음", got[-1]["success"] is True)
+        task.cancel()
+
+    # 3) 앱이 보낸 요청의 결과를 보드가 음성으로 읽지 않는지 + stt_result는 보낸 쪽에 되돌려주지 않는지
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/") as app2, \
+            websockets.connect(HOST + "/board") as board, websockets.connect(HOST + "/web") as web:
+        await recv_until(web, lambda m: m["type"] == "state_sync")
+        replies = [[device_result(2, {"temperature": 24})]]
+        task = asyncio.create_task(web_script(web, replies))
+        await drain(board, 0.4)
+        rid = str(uuid.uuid4())
+        await app.send(json.dumps(req_text(AC24, "에어컨 이십사도로 해줘", rid), ensure_ascii=False))
+        await recv_until(app, lambda m: m.get("request_id") == rid and m.get("status") == "completed")
+        on_board = await drain(board, 0.6)
+        check("앱이 보낸 요청은 보드에 speak_result를 보내지 않음 (진행 상태만)",
+              not any(m["type"] == "speak_result" for m in on_board)
+              and any(m["type"] == "command_update" for m in on_board))
+
+        stt = {"type": "stt_result", "request_id": "from-app", "recognized_text": "불 켜줘"}
+        await app.send(json.dumps(stt, ensure_ascii=False))
+        other = await recv_until(app2, lambda m: m.get("type") == "stt_result")
+        back = [m for m in await drain(app, 0.5) if m.get("type") == "stt_result"]
+        to_board = [m for m in await drain(board, 0.3) if m.get("type") == "stt_result"]
+        check("앱의 stt_result는 다른 앱에만 전달 (보낸 앱·보드에는 안 감)", other == stt and not back and not to_board)
+        task.cancel()
+
+
 async def main():
     # 1) 웹 없음
     async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
@@ -282,6 +358,7 @@ async def main():
     await state_tests()
     await stt_tests()
     await report_tests()
+    await route_tests()
 
     print(f"\n{sum(sys_results)}/{len(sys_results)} 통과")
 

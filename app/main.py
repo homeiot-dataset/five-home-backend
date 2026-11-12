@@ -68,9 +68,10 @@ def parse_json(raw):
 
 
 class Pending:
-    def __init__(self, command, recognized_text):
+    def __init__(self, command, recognized_text, origin="board"):
         self.command = command
         self.recognized_text = recognized_text
+        self.origin = origin          # 요청을 보낸 쪽: "board"(/board 연결) 또는 "app"(/ 연결)
         self.timeout_task = None
 
 
@@ -186,10 +187,16 @@ class Hub:
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    async def broadcast_apps(self, data):
+    async def broadcast_apps(self, data, include_board=True, exclude=None):
+        """연결된 앱 모두에게 보낸다. 보드 앱(/board 연결)도 진행 상태를 받도록 기본으로 같이 보낸다.
+        exclude: 이 연결에는 보내지 않는다(메시지를 보낸 당사자에게 되돌려주지 않을 때)."""
         for ws in list(self.apps):
+            if ws is exclude:
+                continue
             if not await safe_send(ws, data):
                 self.apps.discard(ws)
+        if include_board and self.board is not None and self.board is not exclude:
+            await safe_send(self.board, data)
 
     async def broadcast_connection(self):
         await self.broadcast_apps(self.connection_payload())
@@ -219,18 +226,23 @@ class Hub:
             p.timeout_task.cancel()
         return p
 
-    async def fail(self, request_id, error_code, message, recognized_text=""):
+    async def _fail_from(self, origin, *args):
+        await self.fail(*args, origin=origin)
+
+    async def fail(self, request_id, error_code, message, recognized_text="", origin="board"):
         p = self._drop_pending(request_id)
         if p:
             recognized_text = recognized_text or p.recognized_text
+            origin = p.origin
         self._remember(request_id, error_code)
         log.warning("실패 %s %s", request_id, error_code)
         await self.update_app(request_id, "failed", recognized_text, message, error_code)
-        await safe_send(self.board, {
-            "type": "speak_result", "schema_version": SCHEMA_VERSION,
-            "request_id": request_id, "message": message,
-            "success": False, "error_code": error_code,
-        })
+        if origin == "board":   # TTS 안내는 음성 요청을 보낸 보드에만
+            await safe_send(self.board, {
+                "type": "speak_result", "schema_version": SCHEMA_VERSION,
+                "request_id": request_id, "message": message,
+                "success": False, "error_code": error_code,
+            })
 
     async def _timeout(self, request_id):
         await asyncio.sleep(APPLY_TIMEOUT_SEC)
@@ -238,7 +250,7 @@ class Hub:
             await self.fail(request_id, "TIMEOUT", "적용 여부를 확인하지 못했어요.")
 
     # ---------- 보드: stt_result (음성 인식 결과를 앱에 그대로 전달) ----------
-    async def handle_stt_result(self, msg):
+    async def handle_stt_result(self, msg, sender=None):
         """보드가 STT 결과를 보내면, 내용을 바꾸지 않고 연결된 모든 앱에 그대로 전달한다.
         (보드와 앱이 정한 필드가 무엇이든 서버가 가공하지 않는다. 필수는 type과 문자열 recognized_text뿐)"""
         if not isinstance(msg.get("recognized_text"), str):
@@ -247,10 +259,10 @@ class Hub:
         if not isinstance(msg.get("request_id"), str):
             log.warning("request_id 없는 stt_result (그대로 전달은 해요)")
         log.info("STT 결과 전달: %s", msg["recognized_text"])
-        await self.broadcast_apps(msg)
+        await self.broadcast_apps(msg, include_board=False, exclude=sender)
 
-    # ---------- 보드: command_request (API03) ----------
-    async def handle_command_request(self, msg):
+    # ---------- 보드(또는 앱): command_request (API03) ----------
+    async def handle_command_request(self, msg, origin="board"):
         request_id = msg.get("request_id")
         text = msg.get("recognized_text", "")
         if not isinstance(request_id, str) or not request_id:
@@ -259,15 +271,16 @@ class Hub:
         if not isinstance(text, str):
             text = ""
         if msg.get("schema_version") != SCHEMA_VERSION:
-            await self.fail(request_id, "INVALID_COMMAND", "지원하지 않는 규격 버전이에요.", text)
+            await self._fail_from(origin, request_id, "INVALID_COMMAND", "지원하지 않는 규격 버전이에요.", text)
             return
         if request_id in self.pending or request_id in self.finished:
             # 이미 처리 중이거나 끝난 요청은 다시 실행하지 않는다
-            await safe_send(self.board, {
-                "type": "speak_result", "schema_version": SCHEMA_VERSION,
-                "request_id": request_id, "message": "이미 처리한 요청이에요.",
-                "success": False, "error_code": "DUPLICATE_REQUEST",
-            })
+            if origin == "board":
+                await safe_send(self.board, {
+                    "type": "speak_result", "schema_version": SCHEMA_VERSION,
+                    "request_id": request_id, "message": "이미 처리한 요청이에요.",
+                    "success": False, "error_code": "DUPLICATE_REQUEST",
+                })
             return
 
         log.info("명령 수신 %s %s", request_id, text)
@@ -278,7 +291,7 @@ class Hub:
             # 보드가 모델 출력(DSL)을 그대로 보낸 경우: 서버가 JSON 명령으로 변환
             command = parse_dsl(msg["dsl"])
             if command is None:
-                await self.fail(request_id, "INVALID_COMMAND", "모델 출력 형식이 올바르지 않아요.", text)
+                await self._fail_from(origin, request_id, "INVALID_COMMAND", "모델 출력 형식이 올바르지 않아요.", text)
                 return
         if isinstance(command, dict) and command.get("function") == CONFIRM_FUNCTION:
             # 모델이 모호한 요청이라고 판단한 경우: 기기는 건드리지 않고 다시 말해 달라고만 안내
@@ -286,26 +299,26 @@ class Hub:
             confirm = args.get("confirm") if isinstance(args, dict) else None
             if set(command) == {"function", "arguments"} and set(args) == {"confirm"} \
                     and isinstance(confirm, int) and not isinstance(confirm, bool) and confirm == 1:
-                await self.fail(request_id, "NEED_CONFIRMATION", CONFIRM_MESSAGE, text)
+                await self._fail_from(origin, request_id, "NEED_CONFIRMATION", CONFIRM_MESSAGE, text)
             else:
-                await self.fail(request_id, "INVALID_ARGUMENT", "확인 요청 형식이 올바르지 않아요.", text)
+                await self._fail_from(origin, request_id, "INVALID_ARGUMENT", "확인 요청 형식이 올바르지 않아요.", text)
             return
         error = validate_command(command)
         if error:
-            await self.fail(request_id, error[0], error[1], text)
+            await self._fail_from(origin, request_id, error[0], error[1], text)
             return
         if self.web is None:
-            await self.fail(request_id, "WEB_DISCONNECTED", "웹 시뮬레이터가 연결돼 있지 않아요.", text)
+            await self._fail_from(origin, request_id, "WEB_DISCONNECTED", "웹 시뮬레이터가 연결돼 있지 않아요.", text)
             return
 
-        p = Pending(command, text)
+        p = Pending(command, text, origin)
         self.pending[request_id] = p
         sent = await safe_send(self.web, {
             "type": "apply_command", "schema_version": SCHEMA_VERSION,
             "request_id": request_id, "command": command,
         })
         if not sent:
-            await self.fail(request_id, "WEB_DISCONNECTED", "웹 시뮬레이터에 전달하지 못했어요.", text)
+            await self._fail_from(origin, request_id, "WEB_DISCONNECTED", "웹 시뮬레이터에 전달하지 못했어요.", text)
             return
         await self.update_app(request_id, "applying", text, "기기에 적용하고 있어요.")
         p.timeout_task = asyncio.create_task(self._timeout(request_id))
@@ -344,10 +357,11 @@ class Hub:
             self._remember(request_id, "completed")
             log.info("완료 %s", request_id)
             await self.update_app(request_id, "completed", p.recognized_text, message)
-            await safe_send(self.board, {
-                "type": "speak_result", "schema_version": SCHEMA_VERSION,
-                "request_id": request_id, "message": message, "success": True,
-            })
+            if p.origin == "board":
+                await safe_send(self.board, {
+                    "type": "speak_result", "schema_version": SCHEMA_VERSION,
+                    "request_id": request_id, "message": message, "success": True,
+                })
         else:
             any_ok = any(r["success"] for r in results)
             web_code = msg.get("error_code")
@@ -398,7 +412,7 @@ async def handle_board(ws):
     old, hub.board = hub.board, ws
     await _replace(old)
     log.info("보드 연결")
-    await hub.broadcast_connection()
+    await hub.broadcast_connection()      # 앱들과 방금 접속한 보드 모두에게 현재 연결 상태를 알린다
     try:
         async for raw in ws:
             msg = parse_json(raw)
@@ -449,8 +463,15 @@ async def handle_app(ws):
     try:
         async for raw in ws:
             msg = parse_json(raw)
-            if msg and msg.get("type") == "demo_start" and isinstance(msg.get("request_id"), str):
+            if not msg:
+                continue
+            kind = msg.get("type")
+            if kind == "demo_start" and isinstance(msg.get("request_id"), str):
                 asyncio.create_task(hub.run_demo(ws, msg["request_id"]))
+            elif kind == "command_request":     # 앱(STT 탑재)이 / 경로로 요청을 보내도 같은 방식으로 처리
+                await hub.handle_command_request(msg, origin="app")
+            elif kind == "stt_result":
+                await hub.handle_stt_result(msg, sender=ws)
     except Exception as e:
         log.debug("앱 연결 종료: %r", e)
     finally:
