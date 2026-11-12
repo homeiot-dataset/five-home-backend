@@ -19,7 +19,7 @@ from websockets.asyncio.server import serve
 
 from .dsl import parse_dsl
 from .messages import DEVICE_NAMES, success_message
-from .validation import validate_command
+from .validation import clean_device_state, validate_command
 
 HOST = "0.0.0.0"
 PORT = 8765
@@ -146,6 +146,35 @@ class Hub:
             self.state_version += 1
             self.save_state()
         return DEVICE_NAMES[obj] if prev_power is False else None
+
+    # ---------- 웹: state_report (웹 화면에서 버튼으로 직접 바꾼 기기 상태) ----------
+    async def handle_state_report(self, msg):
+        """웹이 직접 조작으로 바뀐 기기 상태를 알려주면 기준 저장소에 합친다.
+        알 수 없는 기기·항목, 범위 밖 값은 건너뛴다. (웹의 state_sync 처리와 같은 방식)"""
+        if msg.get("schema_version") != SCHEMA_VERSION:
+            log.warning("schema_version이 다른 state_report 무시")
+            return
+        devices = msg.get("devices")
+        if not isinstance(devices, dict):
+            log.warning("devices가 없는 state_report 무시")
+            return
+        changed = False
+        for key, state in devices.items():
+            try:
+                obj = int(key)
+            except (TypeError, ValueError):
+                continue
+            clean = clean_device_state(obj, state)
+            if not clean:
+                continue
+            current = self.device_state.setdefault(obj, {})
+            if any(current.get(k) != v for k, v in clean.items()):
+                changed = True
+            current.update(clean)
+        if changed:
+            self.state_version += 1
+            self.save_state()
+            log.info("웹 직접 조작 반영 (state_version=%d)", self.state_version)
 
     # ---------- 앱으로 보내는 메시지 ----------
     def connection_payload(self):
@@ -397,8 +426,12 @@ async def handle_web(ws):
     try:
         async for raw in ws:
             msg = parse_json(raw)
-            if msg and msg.get("type") == "apply_result":
+            if not msg:
+                continue
+            if msg.get("type") == "apply_result":
                 await hub.handle_apply_result(msg)
+            elif msg.get("type") == "state_report":
+                await hub.handle_state_report(msg)
     except Exception as e:
         log.debug("웹 연결 종료: %r", e)
     finally:

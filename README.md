@@ -19,7 +19,7 @@ python -m app.main
 |---|---|---|---|
 | 모바일 앱 | `ws://PC주소:8765/` | `demo_start` | `command_update`, `connection_update`, `stt_result` |
 | 보드 | `ws://PC주소:8765/board` | `command_request`, `stt_result` | `speak_result` |
-| 웹(Three.js) | `ws://PC주소:8765/web` | `apply_result` | `apply_command`, `state_sync` |
+| 웹(Three.js) | `ws://PC주소:8765/web` | `apply_result`, `state_report` | `apply_command`, `state_sync` |
 
 앱은 기존 테스트 서버와 같은 주소(포트 8765, 경로 없음)라서 설정을 바꿀 필요가 없어요.
 
@@ -117,9 +117,19 @@ python tests/fake_clients.py board ac 23    # 가짜 보드: 에어컨 23도
 
 - 웹의 처음 상태가 바뀌면 `app/main.py`의 `DEFAULT_DEVICE_STATE`도 같이 바꿔주세요.
 - 서버가 기록한 상태를 기본값으로 되돌리려면 서버를 끄고 `state.json` 파일을 지운 뒤 다시 켜면 돼요.
-- 웹 화면에서 직접 누른 버튼(음성 명령이 아닌 수동 조작)은 서버가 알 수 없어요. 그래서 수동으로 바꾼 뒤에는 서버가 기록한 상태와 웹 화면이 어긋날 수 있어요.
+- 웹 화면에서 직접 누른 버튼(음성 명령이 아닌 수동 조작)은 웹이 `state_report`로 알려줘요(위 형식). 웹이 서버에 연결되지 않은 동안 바꾼 건 서버가 알 수 없어요.
 - 웹의 `state_version`은 새로고침하면 0부터 다시 시작해서, 서버는 순서 판단에 쓰지 않고 자기 번호를 따로 관리해요.
 - 지금 웹은 모르는 type을 로그만 남기고 무시하니까, 웹이 이 메시지를 처리하도록 만들기 전에도 깨지지 않아요.
+
+**state_report 형식 (웹 -> 서버, 웹 화면에서 버튼으로 직접 바꿨을 때)**
+```json
+{"type":"state_report","schema_version":"1.0",
+ "devices":{"2":{"power":true,"temperature":26},"4":{"power":false}}}
+```
+- 서버는 이 상태를 기록에 합쳐서 저장해요. 그래서 웹에서 직접 켜둔 에어컨에 "에어컨 23도"를 말하면 "같이 켰어요"가 붙지 않고, 꺼둔 TV에는 붙어요.
+- `devices`의 키는 기기 번호예요. 허용 항목과 범위는 조명 `power` / 에어컨 `power`, `temperature` 16~30, `fan` 1~4, `mode` 1~3 / 블라인드 `position` 0~100 / TV `power`, `volume` 0~100, `channel` 1~999 예요.
+- 모르는 기기·항목, 범위 밖이거나 형식이 틀린 값은 그 항목만 건너뛰고 나머지는 반영해요(서버 응답은 없어요).
+- `schema_version`이 `"1.0"`이 아니면 통째로 무시해요. 바뀐 게 없으면 상태 버전을 올리지 않아요.
 
 **다른 담당이 할 일 (회의 결정 기준)**
 - 웹(최미주): 장면 4, 5 버튼과 동작(귀가: 조명·에어컨 켜기, 블라인드 닫기, TV 그대로 / 기상: 조명 켜기, 블라인드 열기, TV 켜기, 에어컨 그대로), `state_sync`를 받아 화면 맞추기

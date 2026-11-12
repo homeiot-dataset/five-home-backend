@@ -63,3 +63,32 @@ def validate_command(command):
             return "INVALID_ARGUMENT", "지원하지 않는 장면이에요."
 
     return None
+
+
+# 웹이 알려주는 기기 상태(state_report)에서 허용하는 항목. None은 true/false(전원), 튜플은 정수 범위.
+# 범위는 위의 SPECIAL_RANGES에서 가져와서 명령 검증과 어긋나지 않게 한다.
+STATE_FIELDS = {
+    1: {"power": None},
+    2: {"power": None, "temperature": SPECIAL_RANGES[(2, 1)], "fan": SPECIAL_RANGES[(2, 2)],
+        "mode": SPECIAL_RANGES[(2, 3)]},
+    3: {"position": SPECIAL_RANGES[(3, 1)]},
+    4: {"power": None, "volume": SPECIAL_RANGES[(4, 1)], "channel": SPECIAL_RANGES[(4, 2)]},
+}
+
+
+def clean_device_state(obj, state):
+    """알 수 없는 기기·항목, 형식이 틀리거나 범위 밖인 값은 버리고, 통과한 항목만 돌려준다."""
+    fields = STATE_FIELDS.get(obj)
+    if fields is None or not isinstance(state, dict):
+        return {}
+    out = {}
+    for key, value in state.items():
+        if key not in fields:
+            continue
+        rng = fields[key]
+        if rng is None:
+            if isinstance(value, bool):
+                out[key] = value
+        elif _is_int(value) and rng[0] <= value <= rng[1]:
+            out[key] = value
+    return out

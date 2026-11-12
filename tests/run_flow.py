@@ -146,6 +146,44 @@ async def stt_tests():
         check("앱 2대 모두 stt_result 수신", m1 == stt and m2 == stt)
 
 
+async def report_tests():
+    """웹이 직접 조작을 state_report로 알리면 서버 기록(/health)이 바뀌고, 안내 문구에 반영되는지"""
+    async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board, \
+            websockets.connect(HOST + "/web") as web:
+        await recv_until(web, lambda m: m["type"] == "state_sync")
+        replies = []
+        task = asyncio.create_task(web_script(web, replies))
+
+        # 웹에서 TV를 끈 상태로 직접 조작 -> 서버가 기록
+        await web.send(json.dumps({"type": "state_report", "schema_version": "1.0",
+                                   "devices": {"4": {"power": False}, "2": {"power": True, "temperature": 26}}}))
+        await asyncio.sleep(0.5)
+        h = health()["devices"]
+        check("웹 직접 조작(state_report)이 서버 기록에 반영", h["4"]["power"] is False and h["2"]["power"] is True
+              and h["2"]["temperature"] == 26)
+
+        # 에어컨은 웹에서 이미 켜둔 상태 -> 켬 안내 없음 / TV는 꺼둔 상태 -> 켬 안내 있음
+        replies.append([device_result(2, {"temperature": 28})])
+        await board.send(json.dumps(req({"function": "control_special_feature",
+                                         "arguments": {"object": 2, "type": 1, "value": 28}}, "")))
+        m = await recv_until(app, lambda m: m.get("status") == "completed" and "28" in m["message"])
+        check("웹에서 켜둔 에어컨은 '같이 켰어요' 안내 없음", "같이 켰어요" not in m["message"])
+
+        replies.append([device_result(4, {"volume": 25})])
+        await board.send(json.dumps(req({"function": "control_special_feature",
+                                         "arguments": {"object": 4, "type": 1, "value": 25}}, "")))
+        m = await recv_until(app, lambda m: m.get("status") == "completed" and "25" in m["message"])
+        check("웹에서 꺼둔 TV는 '같이 켰어요' 안내 있음", "TV도 같이 켰어요" in m["message"])
+
+        # 잘못된 값은 버려지고 기록이 오염되지 않음
+        before = health()["devices"]["4"]
+        await web.send(json.dumps({"type": "state_report", "schema_version": "1.0",
+                                   "devices": {"4": {"volume": 9999, "channel": "7", "power": 1}}}))
+        await asyncio.sleep(0.4)
+        check("범위 밖·형식이 틀린 state_report는 기록을 바꾸지 않음", health()["devices"]["4"] == before)
+        task.cancel()
+
+
 async def main():
     # 1) 웹 없음
     async with websockets.connect(HOST + "/") as app, websockets.connect(HOST + "/board") as board:
@@ -243,6 +281,7 @@ async def main():
 
     await state_tests()
     await stt_tests()
+    await report_tests()
 
     print(f"\n{sum(sys_results)}/{len(sys_results)} 통과")
 

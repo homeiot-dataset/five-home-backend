@@ -3,10 +3,11 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ["FIVE_HOME_STATE_FILE"] = ""   # 단위 시험이 진짜 state.json을 덮어쓰지 않도록 저장을 끈다
 
 from app.dsl import parse_dsl          # noqa: E402
 from app.messages import ro, success_message  # noqa: E402
-from app.validation import validate_command   # noqa: E402
+from app.validation import clean_device_state, validate_command   # noqa: E402
 
 fails = 0
 
@@ -59,6 +60,31 @@ check("state_sync는 항상 4대 전부", set(Hub().state_payload()["devices"]) 
 h2 = Hub()
 check("전원 개념 없는 블라인드 값 변경은 켬 안내 없음",
       h2.record_state(special(3, 1, 50), [{"object": 3, "success": True, "state": {"position": 50}}], True) is None)
+
+# 웹 직접 조작(state_report) 반영
+import asyncio  # noqa: E402
+
+hr = Hub()
+asyncio.run(hr.handle_state_report({"type": "state_report", "schema_version": "1.0", "devices": {
+    "1": {"power": True},
+    "2": {"power": True, "temperature": 23, "unknown": 1},
+    "4": {"volume": 999, "power": "yes", "channel": 7},
+    "9": {"power": True}, "x": {"power": True}}}))
+check("state_report: 조명 켜짐 반영", hr.device_state[1]["power"] is True)
+check("state_report: 에어컨 켜짐·23도 반영, 모르는 항목은 버림",
+      hr.device_state[2] == {"power": True, "temperature": 23, "fan": 2, "mode": 1})
+check("state_report: TV 범위 밖 볼륨·잘못된 전원값은 버리고 채널만 반영",
+      hr.device_state[4] == {"power": False, "volume": 20, "channel": 7})
+check("state_report: 없는 기기(9)·잘못된 키(x)는 무시", set(hr.device_state) == {1, 2, 3, 4})
+v = hr.state_version
+asyncio.run(hr.handle_state_report({"type": "state_report", "schema_version": "1.0", "devices": {"1": {"power": True}}}))
+check("state_report: 같은 상태를 또 보내면 버전을 올리지 않음", hr.state_version == v and v >= 1)
+asyncio.run(hr.handle_state_report({"type": "state_report", "schema_version": "9.9", "devices": {"1": {"power": False}}}))
+check("state_report: schema_version이 다르면 무시", hr.device_state[1]["power"] is True)
+check("clean_device_state: 불리언·정수 구분", clean_device_state(2, {"power": 1, "fan": True, "mode": 3}) == {"mode": 3})
+# 수동으로 켠 에어컨은 '같이 켰어요' 안내가 붙지 않아야 함
+check("웹에서 수동으로 켜둔 에어컨에 23도 -> 켬 안내 없음",
+      hr.record_state(special(2, 1, 28), [{"object": 2, "success": True, "state": {"temperature": 28}}], True) is None)
 
 # DSL
 check("DSL five_0", parse_dsl("<five_0>(object=1, type=1)<five_end>") == dev(1, 1))
